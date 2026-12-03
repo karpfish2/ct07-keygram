@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Создаётся build.sh из api.properties; не править вручную. -->
+<resources>
+    <string name="api_id" translatable="false">94575</string>
+    <string name="api_hash" translatable="false">a3406de8d171bb422bb6ddf3bbd800e2</string>
+    <string name="test_dc" translatable="false">0</string>
+</resources>

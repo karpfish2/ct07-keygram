@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Значок уведомления: два облачка (строки — встречным обходом, чтобы были «дырками» при nonzero). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M4,3h11a2,2 0 0 1 2,2v7a2,2 0 0 1 -2,2h-7l-4,3v-3a2,2 0 0 1 -2,-2v-7a2,2 0 0 1 2,-2z
+            M6,6v1.6h8v-1.6z M6,9v1.6h5v-1.6z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M19,8h1a2,2 0 0 1 2,2v6a2,2 0 0 1 -2,2v3l-4,-3h-5a2,2 0 0 1 -2,-2v-0.5h6a3,3 0 0 0 3,-3z" />
+</vector>
