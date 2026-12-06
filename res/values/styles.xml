@@ -7,4 +7,9 @@
         <item name="android:windowContentOverlay">@null</item>
         <item name="android:windowDisablePreview">true</item>
     </style>
+    <!-- Сканер QR: превью камеры во весь экран, чёрные системные панели. -->
+    <style name="Theme.KeyGram.Scan">
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+    </style>
 </resources>
