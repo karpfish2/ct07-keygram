@@ -54,12 +54,14 @@ final class Tg implements Client.ResultHandler {
     final HashMap<Long, TdApi.User> users = new HashMap<>();
     final HashMap<Long, TdApi.Supergroup> supergroups = new HashMap<>();
     final Notifier notifier;
+    final Vpn vpn;
     TdApi.AuthorizationState auth;
     TdApi.ConnectionState conn;
     long myId;
     String version = "";
     boolean mainComplete, archiveComplete; // loadChats ответил 404 — все чаты списка уже известны
     boolean online;
+    boolean paramsSent;
 
     private Client client;
     private boolean closing;
@@ -81,6 +83,8 @@ final class Tg implements Client.ResultHandler {
             Log.e(TAG, "tdlib", e);
         }
         notifier = new Notifier(c, this);
+        vpn = new Vpn(this);
+        vpn.autoStart();
         client = Client.create(this, null, null);
         c.registerReceiver(new BroadcastReceiver() {
             @Override
@@ -159,6 +163,7 @@ final class Tg implements Client.ResultHandler {
     void shutdown() {
         if (closing) return;
         closing = true;
+        vpn.stopServiceOnly();
         if (client == null) { Process.killProcess(Process.myPid()); return; }
         send(new TdApi.Close());
         h.postDelayed(new Runnable() { // если TDLib не ответит
@@ -308,6 +313,7 @@ final class Tg implements Client.ResultHandler {
                 break;
             case TdApi.AuthorizationStateClosed.CONSTRUCTOR:
                 client = null;
+                paramsSent = false;
                 if (closing) { Process.killProcess(Process.myPid()); return; }
                 // выход из аккаунта (или сбой): новый клиент с чистым состоянием
                 chats.clear();
@@ -346,6 +352,10 @@ final class Tg implements Client.ResultHandler {
             @Override
             public void on(TdApi.Object o) {
                 if (o instanceof TdApi.Error) Log.e(TAG, "params: " + o);
+                else {
+                    paramsSent = true;
+                    vpn.syncOnTdReady();
+                }
             }
         });
         updateNetwork();

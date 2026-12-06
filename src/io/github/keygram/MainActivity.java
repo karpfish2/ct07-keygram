@@ -48,31 +48,67 @@ import java.util.List;
  * Чаты: ↑/↓, * # страница, OK открыть, цифры — поиск T9, долгое OK — действия, левая софт — меню.
  * Чат: ↑/↓ по сообщениям, OK на сообщении — действия, на поле ответа (или зелёная) — набор, * # — к началу/концу.
  */
-public final class MainActivity extends Activity implements Tg.Listener, Images.Sink {
+public final class MainActivity extends Activity implements Tg.Listener, Images.Sink, Vpn.Listener {
     private static final int SHEET_MENU = 1, SHEET_CHAT = 2, SHEET_CHATMENU = 3, SHEET_MSG = 4, SHEET_CONFIRM = 5,
             SHEET_LINKS = 6, SHEET_PICK = 7, SHEET_CONTACTS = 8, SHEET_PROXY = 9, SHEET_PROXY_ITEM = 10,
-            SHEET_INFO = 11, SHEET_DELETE = 12;
+            SHEET_INFO = 11, SHEET_DELETE = 12, SHEET_VPN_SERVERS = 13, SHEET_VPN_CTX = 14;
     private static final int M_ARCHIVE = 0, M_CONTACTS = 1, M_NOTIFY = 2, M_SOUND = 3, M_VIBRATE = 4, M_PROXY = 5,
-            M_COLOR = 6, M_THEME = 7, M_FONT = 8, M_ABOUT = 9, M_LOGOUT = 10, M_EXIT = 11, M_QR = 12, M_PHONE = 13, M_SAVED = 14;
+            M_COLOR = 6, M_THEME = 7, M_FONT = 8, M_ABOUT = 9, M_LOGOUT = 10, M_EXIT = 11, M_QR = 12, M_PHONE = 13, M_SAVED = 14,
+            M_VPN = 15, M_VPN_TOGGLE = 16, M_VPN_SCAN = 17, M_VPN_SERVERS = 18, M_VPN_UPDATE = 19, M_VPN_TEST = 20,
+            M_VPN_LOG = 21, M_VPN_NEXT = 22, M_VPN_PASTE = 23;
     private static final int A_OPEN = 20, A_READ = 21, A_UNREAD = 22, A_MUTE = 23, A_WRITE = 24, A_TOP = 25,
             A_BOTTOM = 26, A_REPLY = 27, A_COPY = 28, A_PHOTO = 29, A_LINK = 30, A_FORWARD = 31, A_DELETE = 32,
             A_SAVE = 33, A_RETRY = 34, A_YES = 35, A_NO = 36, A_DEL_ALL = 37, A_DEL_ME = 38, A_ENABLE = 39,
-            A_REMOVE = 40, A_NOPROXY = 41, A_PASTE = 42, A_TYPE = 43, A_SEND_PHOTO = 44, A_SEND_NOTE = 45, A_PLAY = 46;
-    private static final int REQ_PICK = 10, REQ_NOTE = 11;
+            A_REMOVE = 40, A_NOPROXY = 41, A_PASTE = 42, A_TYPE = 43, A_SEND_PHOTO = 44, A_SEND_NOTE = 45, A_PLAY = 46,
+            A_VPN_USE = 47, A_VPN_INFO = 48, A_VPN_DEL = 49;
+    private static final int REQ_PICK = 10, REQ_NOTE = 11, REQ_SCAN = 12;
     private static final int PICK_FORWARD = 1, PICK_SHARE = 2;
     private static final int IN_MSG = 0, IN_PASSWORD = 1, IN_NAME = 2, IN_EMAIL = 3, IN_PROXY = 4, IN_CAPTION = 5;
-    private static final int CONFIRM_LOGOUT = 1, CONFIRM_PROXY = 2;
+    private static final int CONFIRM_LOGOUT = 1, CONFIRM_PROXY = 2, CONFIRM_VPN_DEL = 3;
 
     /** Чат на экране: его сообщения не дают звука уведомления. */
     static volatile long visibleChat;
 
     private Tg tg;
     private Prefs prefs;
+    private Vpn vpn;
     private MainView view;
     private Images img;
     private FrameLayout root;
     private final Handler h = new Handler();
     private boolean resumed;
+
+    // встроенный VPN
+    private boolean vpnDismissed;
+    private int vpnReturnScreen = MainView.LIST, vpnCtxIndex = -1;
+
+    private final Runnable vpnTick = new Runnable() {
+        @Override
+        public void run() {
+            if (resumed && view.screen == MainView.VPN && vpn.state() == Vpn.ON) {
+                vpn.query();
+                view.invalidate();
+            }
+            if (resumed) h.postDelayed(this, 1000);
+        }
+    };
+
+    private final Runnable vpnRestart = new Runnable() {
+        @Override
+        public void run() {
+            if (vpn.state() != Vpn.OFF) vpn.startCurrent();
+        }
+    };
+
+    private final Vpn.AsyncCb vpnAsyncCb = new Vpn.AsyncCb() {
+        @Override
+        public void onDone(String snack, boolean open, boolean autoConnect) {
+            if (open && view.screen != MainView.VPN) openVpn(!tg.ready() && !vpnDismissed);
+            if (snack != null) view.showSnack(snack);
+            syncVpnView();
+            view.invalidate();
+        }
+    };
 
     // вход
     private boolean editingPhone, loginBusy;
@@ -135,6 +171,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         super.onCreate(b);
         tg = Tg.get(this);
         prefs = tg.prefs;
+        vpn = tg.vpn;
         view = new MainView(this, tg);
         view.setFocusable(false); // все клавиши приходят в onKeyDown активити
         view.setFontScale(Prefs.FONT[prefs.font]);
@@ -147,10 +184,15 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         setContentView(root);
         applyTheme();
         tg.addListener(this);
+        vpn.addListener(this);
+        syncVpnView();
         updateLogin();
         if (tg.ready()) {
+            vpnDismissed = true;
             showList(false);
             TgService.sync(this);
+        } else if (Vpn.ENABLED && tg.auth instanceof TdApi.AuthorizationStateWaitPhoneNumber && !vpnDismissed) {
+            openVpn(true);
         }
         handleIntent(getIntent());
         new Thread(new Runnable() {
@@ -163,7 +205,10 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
 
     @Override
     protected void onDestroy() {
+        h.removeCallbacks(vpnTick);
+        h.removeCallbacks(vpnRestart);
         tg.removeListener(this);
+        vpn.removeListener(this);
         img.close();
         if (isFinishing() && !(prefs.notify && tg.ready())) tg.shutdown();
         super.onDestroy();
@@ -183,6 +228,12 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         MouseMode.removeSelf(this);
         getContentResolver().registerContentObserver(MouseMode.URI, false, mouseObserver);
         tg.setOnline(true);
+        if (Vpn.ENABLED) {
+            vpn.query();
+            syncVpnView();
+            h.removeCallbacks(vpnTick);
+            h.post(vpnTick);
+        }
         if (view.screen == MainView.CHAT || view.screen == MainView.PHOTO) {
             tg.send(new TdApi.OpenChat(chatId));
             visibleChat = chatId;
@@ -195,6 +246,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     protected void onPause() {
         super.onPause();
         resumed = false;
+        h.removeCallbacks(vpnTick);
         getContentResolver().unregisterContentObserver(mouseObserver);
         if (edit != null && inputMode == IN_MSG) saveDraft(edit.getText().toString());
         if (chatId != 0 && (view.screen == MainView.CHAT || view.screen == MainView.PHOTO)) tg.send(new TdApi.CloseChat(chatId));
@@ -210,6 +262,12 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
 
     @Override
     public void onImage() {
+        view.invalidate();
+    }
+
+    @Override
+    public void onVpnState() {
+        syncVpnView();
         view.invalidate();
     }
 
@@ -235,17 +293,33 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
 
     private void handleIntent(Intent i) {
         if (i == null) return;
+        final String file = i.getStringExtra("file");
+        final String text = i.getStringExtra("text");
         long cid = i.getLongExtra(Notifier.EXTRA_CHAT, 0);
         Uri data = i.getData();
-        if (cid != 0) {
+        if (Vpn.ENABLED && text != null) {
+            vpn.importText(text, vpnAsyncCb);
+        } else if (Vpn.ENABLED && file != null) {
+            vpn.decodeQrFile(file, vpnAsyncCb);
+        } else if (cid != 0) {
             if (tg.ready()) openChat(cid);
             else pendingChat = cid;
         } else if (Intent.ACTION_VIEW.equals(i.getAction()) && data != null) {
-            pendingLink = data.toString();
-            processPendingLink();
+            String url = data.toString();
+            if (Vpn.ENABLED && vpn.isVpnLink(url)) {
+                vpn.importText(url, vpnAsyncCb);
+            } else {
+                pendingLink = url;
+                processPendingLink();
+            }
         } else if (Intent.ACTION_SEND.equals(i.getAction()) && i.getStringExtra(Intent.EXTRA_TEXT) != null) {
-            shareText = i.getStringExtra(Intent.EXTRA_TEXT);
-            if (tg.ready()) pickChat(PICK_SHARE, "Отправить в чат");
+            String extra = i.getStringExtra(Intent.EXTRA_TEXT);
+            if (Vpn.ENABLED && vpn.looksLikeVpn(extra)) {
+                vpn.importText(extra, vpnAsyncCb);
+            } else {
+                shareText = extra;
+                if (tg.ready()) pickChat(PICK_SHARE, "Отправить в чат");
+            }
         }
         setIntent(new Intent(this, MainActivity.class)); // не повторять при пересоздании
         view.invalidate();
@@ -323,7 +397,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
                 if (view.screen != MainView.LIST || !u.getClass().getSimpleName().startsWith("UpdateChat")
                         && !(u instanceof TdApi.UpdateNewChat)) return;
         }
-        if (view.screen != MainView.LOGIN) refresh();
+        if (view.screen != MainView.LOGIN && view.screen != MainView.VPN) refresh();
         else view.invalidate();
     }
 
@@ -331,11 +405,27 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         updateLogin();
         processPendingLink();
         if (tg.ready()) {
-            if (view.screen == MainView.LOGIN) showList(false);
+            vpnDismissed = true;
+            if (view.screen == MainView.LOGIN || (view.screen == MainView.VPN && view.vpnOnboarding)) showList(false);
             TgService.sync(this);
             if (pendingChat != 0) { openChat(pendingChat); pendingChat = 0; }
             if (shareText != null) pickChat(PICK_SHARE, "Отправить в чат");
-        } else if (view.screen != MainView.LOGIN) {
+        } else if (tg.auth instanceof TdApi.AuthorizationStateClosed) {
+            vpnDismissed = false;
+            closeInput(false);
+            view.sheet = null;
+            view.screen = MainView.LOGIN;
+            chatId = 0;
+            msgs.clear();
+        } else if (tg.auth instanceof TdApi.AuthorizationStateWaitPhoneNumber) {
+            if (view.screen != MainView.LOGIN && view.screen != MainView.VPN) {
+                closeInput(false);
+                view.sheet = null;
+                chatId = 0;
+                msgs.clear();
+            }
+            if (Vpn.ENABLED && !vpnDismissed && view.screen != MainView.VPN) openVpn(true);
+        } else if (view.screen != MainView.LOGIN && view.screen != MainView.VPN) {
             closeInput(false);
             view.sheet = null;
             view.screen = MainView.LOGIN;
@@ -407,7 +497,9 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
             step = MainView.L_PHONE;
             info = "";
         }
-        if (step == MainView.L_PHONE) hint = "Цифры — номер с кодом страны (7… для России). Меню — вход по QR-коду или прокси.";
+        if (step == MainView.L_PHONE) hint = Vpn.ENABLED
+                ? "Цифры — номер с кодом страны (7… для России). Меню — VPN/прокси или вход по QR-коду."
+                : "Цифры — номер с кодом страны (7… для России). Меню — вход по QR-коду или прокси.";
         if (step == MainView.L_CODE || step == MainView.L_EMAIL_CODE) hint = "Цифры — код, OK — войти. Правая софт на пустом поле — сменить номер.";
         if (step != view.login) {
             view.typed = step == MainView.L_PHONE ? lastPhone : "";
@@ -765,6 +857,14 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         if (res != RESULT_OK || data == null) return;
+        if (req == REQ_SCAN) {
+            String t = data.getStringExtra("text");
+            if (Vpn.ENABLED && t != null && !t.isEmpty()) {
+                if (t.startsWith("tg:") || t.contains("t.me/proxy") || t.contains("telegram.me/proxy")) addProxyText(t);
+                else vpn.importText(t, vpnAsyncCb);
+            }
+            return;
+        }
         final String path = data.getStringExtra(CaptureActivity.EXTRA_PATH);
         if (path == null) return;
         final long toChat = chatId;
@@ -967,6 +1067,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     private void addProxyText(String s) {
         s = s.trim();
         if (s.isEmpty()) return;
+        if (Vpn.ENABLED && vpn.looksLikeVpn(s)) { vpn.importText(s, vpnAsyncCb); return; }
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("^([\\w.\\-]+):(\\d{1,5})$").matcher(s);
         if (m.matches()) {
             TdApi.Proxy p = new TdApi.Proxy();
@@ -990,6 +1091,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     }
 
     private void addProxy(TdApi.Proxy p) {
+        vpn.onExternalProxySelected();
         TdApi.AddProxy f = new TdApi.AddProxy();
         f.proxy = p;
         f.enable = true;
@@ -1014,18 +1116,122 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
                 List<String> names = new ArrayList<>(), vals = new ArrayList<>();
                 ids.add(A_NOPROXY); names.add("Без прокси"); vals.add(any ? null : "✓");
                 for (int k = 0; k < proxies.length; k++) {
+                    if (vpn.isManagedProxy(proxies[k])) continue; // управляется через экран VPN
                     ids.add(1000 + k);
                     names.add(proxyName(proxies[k].proxy));
                     vals.add(proxies[k].isEnabled ? "✓" : null);
                 }
                 ids.add(A_PASTE); names.add("Добавить из буфера"); vals.add(null);
                 ids.add(A_TYPE); names.add("Ввести ссылку…"); vals.add(null);
-                MainView.Sheet s = sheet(SHEET_PROXY, "Прокси", ids, names);
+                MainView.Sheet s = sheet(SHEET_PROXY, Vpn.ENABLED ? "Прокси Telegram" : "Прокси", ids, names);
                 s.value = vals.toArray(new String[0]);
                 view.sheet = s;
                 view.invalidate();
             }
         });
+    }
+
+    // ---------------- встроенный VPN (Xray SOCKS5, без TUN) ----------------
+
+    private void openVpn(boolean onboarding) {
+        if (!Vpn.ENABLED) return;
+        closeInput(false);
+        view.sheet = null;
+        if (!onboarding && view.screen != MainView.VPN) vpnReturnScreen = view.screen;
+        view.vpnOnboarding = onboarding;
+        view.screen = MainView.VPN;
+        syncVpnView();
+        vpn.query();
+        view.invalidate();
+    }
+
+    private void finishVpnOnboarding() {
+        vpnDismissed = true;
+        view.vpnOnboarding = false;
+        view.screen = MainView.LOGIN;
+        updateLogin();
+        view.invalidate();
+    }
+
+    private void syncVpnView() {
+        if (!Vpn.ENABLED) return;
+        view.vpnState = vpn.state();
+        view.vpnPort = vpn.port();
+        view.vpnError = vpn.error();
+        view.vpnSince = vpn.since();
+        view.vpnUp = vpn.up();
+        view.vpnDown = vpn.down();
+        view.vpnDelay = vpn.delayText();
+        view.vpnDelayBad = vpn.delayBad();
+        view.vpnCount = vpn.serverCount();
+        view.vpnIndex = vpn.currentIndex();
+        view.vpnServer = vpn.currentName();
+        view.vpnSummary = vpn.currentSummary();
+    }
+
+    private void scanQr() {
+        Intent i = vpn.scanIntent(this);
+        if (i != null) startActivityForResult(i, REQ_SCAN);
+    }
+
+    private void vpnStep(int dir) {
+        if (vpn.serverCount() < 2) return;
+        vpn.step(dir);
+        syncVpnView();
+        if (vpn.state() != Vpn.OFF) {
+            h.removeCallbacks(vpnRestart);
+            h.postDelayed(vpnRestart, 900);
+        }
+    }
+
+    private void vpnSelect(int i) {
+        if (vpn.select(i)) syncVpnView();
+    }
+
+    private void openVpnServers(int sel) {
+        vpnCtxIndex = -1;
+        int n = vpn.serverCount();
+        if (n == 0) { view.sheet = null; return; }
+        MainView.Sheet s = new MainView.Sheet();
+        s.kind = SHEET_VPN_SERVERS;
+        s.title = "VPN-серверы";
+        s.ids = new int[n];
+        s.main = new String[n];
+        s.value = new String[n];
+        int cur = vpn.currentIndex();
+        for (int k = 0; k < n; k++) {
+            s.ids[k] = k;
+            s.main[k] = (k == cur ? "● " : "") + vpn.serverName(k);
+            s.value[k] = vpn.serverListSummary(k);
+        }
+        s.sel = Math.max(0, Math.min(n - 1, sel < 0 ? cur : sel));
+        view.sheet = s;
+    }
+
+    private void openVpnCtx(int i) {
+        if (i < 0 || i >= vpn.serverCount()) return;
+        vpnCtxIndex = i;
+        List<Integer> ids = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        ids.add(A_VPN_USE); names.add(vpn.state() == Vpn.OFF ? "Выбрать и включить" : "Подключиться");
+        ids.add(A_VPN_INFO); names.add("Подробности");
+        ids.add(A_VPN_DEL); names.add("Удалить");
+        view.sheet = sheet(SHEET_VPN_CTX, vpn.serverName(i), ids, names);
+    }
+
+    private void openVpnServerInfo(int i) {
+        List<String> lines = vpn.serverInfoLines(i);
+        List<Integer> ids = new ArrayList<>();
+        for (int k = 0; k < lines.size(); k++) ids.add(k);
+        view.sheet = sheet(SHEET_INFO, vpn.serverName(i), ids, lines);
+    }
+
+    private void openVpnLog() {
+        vpnCtxIndex = -1;
+        List<String> lines = vpn.readLogLines();
+        List<Integer> ids = new ArrayList<>();
+        for (int k = 0; k < lines.size(); k++) ids.add(k);
+        view.sheet = sheet(SHEET_INFO, "Журнал Xray", ids, lines);
     }
 
     // ---------------- файлы ----------------
@@ -1380,7 +1586,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         if (first) { downCode = code; okDown = false; backLong = false; }
         if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
             if (first) {
-                if (view.sheet != null) { selectSheet(view.sheet); view.invalidate(); }
+                if (view.sheet != null && view.sheet.kind != SHEET_VPN_SERVERS) { selectSheet(view.sheet); view.invalidate(); }
                 else { okDown = true; e.startTracking(); }
             }
             return true;
@@ -1403,6 +1609,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         else {
             switch (view.screen) {
                 case MainView.LOGIN: loginKeyDown(code, first); break;
+                case MainView.VPN: vpnKeyDown(code, first); break;
                 case MainView.LIST: listKeyDown(code, e); break;
                 case MainView.CHAT: chatKeyDown(code, first); break;
                 default: photoKeyDown(code);
@@ -1416,7 +1623,9 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     public boolean onKeyLongPress(int code, KeyEvent e) {
         if ((code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) && okDown) {
             okDown = false;
-            if (view.sheet == null) {
+            if (view.sheet != null && view.sheet.kind == SHEET_VPN_SERVERS) {
+                openVpnCtx(view.sheet.sel);
+            } else if (view.sheet == null) {
                 if (view.screen == MainView.LIST) {
                     TdApi.Chat c = view.chatAt(view.sel);
                     if (c != null) chatSheet(c);
@@ -1450,7 +1659,10 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
                 break;
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
-                if (mine && okDown && !longPress) ok();
+                if (mine && okDown && !longPress) {
+                    if (view.sheet != null && view.sheet.kind == SHEET_VPN_SERVERS) selectSheet(view.sheet);
+                    else ok();
+                }
                 okDown = false;
                 break;
         }
@@ -1459,9 +1671,10 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     }
 
     private void left() {
-        if (view.sheet != null) { view.sheet = null; return; }
+        if (view.sheet != null) { view.sheet = null; vpnCtxIndex = -1; return; }
         switch (view.screen) {
             case MainView.LOGIN: openMenu(-1); break;
+            case MainView.VPN: openMenu(-1); break;
             case MainView.LIST: openMenu(-1); break;
             case MainView.CHAT: chatMenu(); break;
             case MainView.PHOTO: if (sendPhoto != null) openInput(IN_CAPTION, view.sendCaption); break;
@@ -1469,10 +1682,28 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     }
 
     private void back() {
-        if (view.sheet != null) { view.sheet = null; return; }
+        if (view.sheet != null) {
+            int k = view.sheet.kind;
+            if (k == SHEET_VPN_CTX || (k == SHEET_CONFIRM && confirmAction == CONFIRM_VPN_DEL)
+                    || (k == SHEET_INFO && vpnCtxIndex >= 0)) {
+                openVpnServers(vpnCtxIndex);
+                return;
+            }
+            view.sheet = null;
+            vpnCtxIndex = -1;
+            return;
+        }
         switch (view.screen) {
             case MainView.LOGIN:
                 loginBack();
+                break;
+            case MainView.VPN:
+                if (view.vpnOnboarding) {
+                    if (vpn.state() != Vpn.OFF) { h.removeCallbacks(vpnRestart); vpn.stopUser(); }
+                    else finishVpnOnboarding();
+                } else {
+                    view.screen = vpnReturnScreen;
+                }
                 break;
             case MainView.LIST:
                 if (!view.query.isEmpty()) {
@@ -1500,6 +1731,16 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     private void ok() {
         switch (view.screen) {
             case MainView.LOGIN: loginOk(); break;
+            case MainView.VPN:
+                if (vpn.serverCount() == 0) scanQr();
+                else if (view.vpnOnboarding) {
+                    if (vpn.state() == Vpn.OFF) vpn.startCurrent();
+                    else finishVpnOnboarding();
+                } else {
+                    if (vpn.state() == Vpn.OFF) vpn.startCurrent();
+                    else { h.removeCallbacks(vpnRestart); vpn.stopUser(); }
+                }
+                break;
             case MainView.LIST: {
                 TdApi.Chat c = view.chatAt(view.sel);
                 if (c != null) openChat(c.id);
@@ -1524,6 +1765,22 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         if (!first || !isDigit(code)) return;
         if ((l == MainView.L_PHONE || l == MainView.L_CODE || l == MainView.L_EMAIL_CODE) && view.typed.length() < 20) {
             view.typed += (char) ('0' + code - KeyEvent.KEYCODE_0);
+        }
+    }
+
+    private void vpnKeyDown(int code, boolean first) {
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                vpnStep(-1);
+                return;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                vpnStep(1);
+                return;
+            case KeyEvent.KEYCODE_CALL:
+                if (first) scanQr();
+                return;
         }
     }
 
@@ -1733,9 +1990,11 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     }
 
     private void aboutSheet() {
+        vpnCtxIndex = -1;
         List<String> lines = new ArrayList<>();
         lines.add("KeyGram " + tg.appVersion());
         lines.add("TDLib " + tg.version + " (модуль Telegram X)");
+        if (Vpn.ENABLED) lines.add(vpn.coreVersion());
         lines.add(tg.testKeys() ? "Ключи API: тестовые TDLib" : "Ключи API: свои");
         if (tg.myId != 0) {
             TdApi.User me = tg.users.get(tg.myId);
@@ -1748,9 +2007,27 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
     }
 
     private void openMenu(int selId) {
+        vpnCtxIndex = -1;
         boolean login = view.screen == MainView.LOGIN;
+        boolean vpnScreen = view.screen == MainView.VPN;
         List<Integer> ids = new ArrayList<>();
-        if (login) {
+        if (vpnScreen) {
+            if (view.vpnOnboarding) ids.add(M_VPN_NEXT);
+            if (vpn.serverCount() > 0) ids.add(M_VPN_TOGGLE);
+            ids.add(M_VPN_SCAN);
+            if (vpn.serverCount() > 0) ids.add(M_VPN_SERVERS);
+            if (vpn.subCount() > 0) ids.add(M_VPN_UPDATE);
+            if (vpn.state() == Vpn.ON) ids.add(M_VPN_TEST);
+            ids.add(M_VPN_PASTE);
+            ids.add(M_VPN_LOG);
+            ids.add(M_PROXY);
+            ids.add(M_COLOR);
+            ids.add(M_THEME);
+            ids.add(M_FONT);
+            ids.add(M_ABOUT);
+            if (view.vpnOnboarding) ids.add(M_EXIT);
+        } else if (login) {
+            if (Vpn.ENABLED) ids.add(M_VPN);
             ids.add(view.login == MainView.L_QR ? M_PHONE : M_QR);
             ids.add(M_PROXY);
             ids.add(M_THEME);
@@ -1761,6 +2038,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
             ids.add(M_SAVED);
             ids.add(M_ARCHIVE);
             ids.add(M_CONTACTS);
+            if (Vpn.ENABLED) ids.add(M_VPN);
             ids.add(M_NOTIFY);
             if (prefs.notify) { ids.add(M_SOUND); ids.add(M_VIBRATE); }
             ids.add(M_PROXY);
@@ -1773,7 +2051,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         }
         MainView.Sheet s = new MainView.Sheet();
         s.kind = SHEET_MENU;
-        s.title = "Меню";
+        s.title = vpnScreen ? "VPN · меню" : "Меню";
         int n = ids.size();
         s.ids = new int[n];
         s.main = new String[n];
@@ -1787,10 +2065,19 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
                 case M_ARCHIVE: s.main[k] = view.archive ? "Все чаты" : "Архив"; break;
                 case M_CONTACTS: s.main[k] = "Контакты"; break;
                 case M_SAVED: s.main[k] = "Избранное"; break;
+                case M_VPN: s.main[k] = "VPN / Прокси"; s.value[k] = vpn.state() == Vpn.ON ? "Вкл" : null; break;
+                case M_VPN_NEXT: s.main[k] = "К входу в Telegram"; break;
+                case M_VPN_TOGGLE: s.main[k] = vpn.state() == Vpn.OFF ? "Включить прокси" : "Выключить прокси"; break;
+                case M_VPN_SCAN: s.main[k] = "Сканировать QR"; break;
+                case M_VPN_SERVERS: s.main[k] = "Серверы"; s.value[k] = String.valueOf(vpn.serverCount()); break;
+                case M_VPN_UPDATE: s.main[k] = "Обновить подписки"; s.value[k] = String.valueOf(vpn.subCount()); break;
+                case M_VPN_TEST: s.main[k] = "Проверить связь"; break;
+                case M_VPN_PASTE: s.main[k] = "Вставить из буфера"; break;
+                case M_VPN_LOG: s.main[k] = "Журнал Xray"; break;
                 case M_NOTIFY: s.main[k] = "Уведомления"; s.value[k] = prefs.notify ? "Вкл" : "Выкл"; break;
                 case M_SOUND: s.main[k] = "Звук"; s.value[k] = prefs.sound ? "Вкл" : "Выкл"; break;
                 case M_VIBRATE: s.main[k] = "Вибрация"; s.value[k] = prefs.vibrate ? "Вкл" : "Выкл"; break;
-                case M_PROXY: s.main[k] = "Прокси"; break;
+                case M_PROXY: s.main[k] = Vpn.ENABLED ? "Прокси Telegram" : "Прокси"; break;
                 case M_COLOR: s.main[k] = "Цвет"; s.value[k] = ThemeColors.SEED_NAMES[prefs.seed]; break;
                 case M_THEME: s.main[k] = "Тема"; s.value[k] = prefs.dark ? "Тёмная" : "Светлая"; break;
                 case M_FONT: s.main[k] = "Шрифт"; s.value[k] = Math.round(Prefs.FONT[prefs.font] * 100) + " %"; break;
@@ -1827,7 +2114,8 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
                 if (s.kind == SHEET_MENU && first) adjust(s.ids[s.sel], code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
                 return;
         }
-        if (!first || !isDigit(code) || s.kind == SHEET_INFO || s.kind == SHEET_PICK || s.kind == SHEET_CONTACTS) return;
+        if (!first || !isDigit(code) || s.kind == SHEET_INFO || s.kind == SHEET_PICK || s.kind == SHEET_CONTACTS
+                || s.kind == SHEET_VPN_SERVERS) return;
         if (code != KeyEvent.KEYCODE_0 && code - KeyEvent.KEYCODE_1 < n) {
             s.sel = code - KeyEvent.KEYCODE_1;
             selectSheet(s);
@@ -1868,13 +2156,43 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
         int id = s.ids[s.sel];
         switch (s.kind) {
             case SHEET_INFO:
-                view.sheet = null;
+                if (vpnCtxIndex >= 0) openVpnServers(vpnCtxIndex);
+                else view.sheet = null;
                 return;
             case SHEET_CONFIRM:
                 view.sheet = null;
-                if (id != A_YES) return;
+                if (id != A_YES) {
+                    if (confirmAction == CONFIRM_VPN_DEL && vpnCtxIndex >= 0) openVpnServers(vpnCtxIndex);
+                    return;
+                }
                 if (confirmAction == CONFIRM_LOGOUT) tg.send(new TdApi.LogOut());
                 else if (confirmAction == CONFIRM_PROXY && pendingProxy != null) addProxy(pendingProxy);
+                else if (confirmAction == CONFIRM_VPN_DEL && vpnCtxIndex >= 0 && vpnCtxIndex < vpn.serverCount()) {
+                    int idx = vpnCtxIndex;
+                    vpn.removeServer(idx);
+                    syncVpnView();
+                    if (vpn.serverCount() == 0) vpnCtxIndex = -1;
+                    else openVpnServers(Math.min(idx, vpn.serverCount() - 1));
+                }
+                return;
+            case SHEET_VPN_SERVERS:
+                view.sheet = null;
+                vpnSelect(s.sel);
+                return;
+            case SHEET_VPN_CTX:
+                switch (id) {
+                    case A_VPN_USE: {
+                        int idx = vpnCtxIndex;
+                        view.sheet = null;
+                        vpnCtxIndex = -1;
+                        vpnSelect(idx);
+                        break;
+                    }
+                    case A_VPN_INFO: openVpnServerInfo(vpnCtxIndex); break;
+                    case A_VPN_DEL:
+                        confirm(CONFIRM_VPN_DEL, "Удалить «" + vpn.serverName(vpnCtxIndex) + "»?", "Удалить");
+                        break;
+                }
                 return;
             case SHEET_CHAT:
             case SHEET_CHATMENU: {
@@ -1992,6 +2310,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
             case SHEET_PROXY: {
                 if (id == A_NOPROXY) {
                     view.sheet = null;
+                    vpn.onExternalProxySelected();
                     tg.send(new TdApi.DisableProxy());
                     view.showSnack("Прокси выключен");
                 } else if (id == A_PASTE) {
@@ -2000,6 +2319,7 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
                     ClipData cd = cm.getPrimaryClip();
                     CharSequence t = cd != null && cd.getItemCount() > 0 ? cd.getItemAt(0).coerceToText(this) : null;
                     if (t == null || t.length() == 0) view.showSnack("Буфер обмена пуст");
+                    else if (Vpn.ENABLED && vpn.looksLikeVpn(t.toString())) vpn.importText(t.toString(), vpnAsyncCb);
                     else addProxyText(t.toString());
                 } else if (id == A_TYPE) {
                     view.sheet = null;
@@ -2018,12 +2338,33 @@ public final class MainActivity extends Activity implements Tg.Listener, Images.
             }
             case SHEET_PROXY_ITEM:
                 view.sheet = null;
-                if (id == A_ENABLE) { tg.send(new TdApi.EnableProxy(sheetProxyId)); view.showSnack("Прокси включён"); }
+                if (id == A_ENABLE) { vpn.onExternalProxySelected(); tg.send(new TdApi.EnableProxy(sheetProxyId)); view.showSnack("Прокси включён"); }
                 else if (id == A_REMOVE) { tg.send(new TdApi.RemoveProxy(sheetProxyId)); view.showSnack("Прокси удалён"); }
                 return;
         }
         // главное меню
         switch (id) {
+            case M_VPN: view.sheet = null; openVpn(false); break;
+            case M_VPN_NEXT: view.sheet = null; finishVpnOnboarding(); break;
+            case M_VPN_TOGGLE:
+                view.sheet = null;
+                if (vpn.state() == Vpn.OFF) vpn.startCurrent();
+                else { h.removeCallbacks(vpnRestart); vpn.stopUser(); }
+                break;
+            case M_VPN_SCAN: view.sheet = null; scanQr(); break;
+            case M_VPN_SERVERS: openVpnServers(-1); break;
+            case M_VPN_UPDATE: view.sheet = null; vpn.updateSubs(vpnAsyncCb); break;
+            case M_VPN_TEST: view.sheet = null; vpn.test(); break;
+            case M_VPN_PASTE: {
+                view.sheet = null;
+                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                ClipData cd = cm.getPrimaryClip();
+                CharSequence t = cd != null && cd.getItemCount() > 0 ? cd.getItemAt(0).coerceToText(this) : null;
+                if (t == null || t.length() == 0) view.showSnack("Буфер обмена пуст");
+                else vpn.importText(t.toString(), vpnAsyncCb);
+                break;
+            }
+            case M_VPN_LOG: openVpnLog(); break;
             case M_ARCHIVE: view.sheet = null; showList(!view.archive); break;
             case M_CONTACTS: view.sheet = null; contactsSheet(); break;
             case M_SAVED:

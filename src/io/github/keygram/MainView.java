@@ -10,6 +10,7 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.os.SystemClock;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
@@ -28,7 +29,7 @@ import java.util.List;
  * поверх — панель-список, бар софт-клавиш, всплывашка. Состояние меняет MainActivity.
  */
 final class MainView extends View {
-    static final int LOGIN = 0, LIST = 1, CHAT = 2, PHOTO = 3;
+    static final int LOGIN = 0, LIST = 1, CHAT = 2, PHOTO = 3, VPN = 4;
     static final int L_WAIT = 0, L_PHONE = 1, L_CODE = 2, L_PASSWORD = 3, L_NAME = 4, L_QR = 5, L_EMAIL = 6,
             L_EMAIL_CODE = 7, L_OTHER = 8;
     private static final int[] AVATAR = {0xFF4F6BED, 0xFF0B8043, 0xFFD93025, 0xFFE37400, 0xFF8E44AD, 0xFF00897B,
@@ -70,6 +71,14 @@ final class MainView extends View {
     int login = L_WAIT;
     String typed = "", loginInfo = "", loginHint = "";
     QrCode qr;
+
+    // встроенный VPN-прокси (Xray SOCKS5, без TUN)
+    boolean vpnOnboarding;
+    int vpnState = Vpn.OFF, vpnPort;
+    String vpnServer, vpnSummary, vpnError, vpnDelay;
+    boolean vpnDelayBad;
+    int vpnIndex, vpnCount;
+    long vpnSince, vpnUp, vpnDown;
 
     // список
     boolean archive;
@@ -333,6 +342,7 @@ final class MainView extends View {
             float bottom = h - softH();
             switch (screen) {
                 case LOGIN: drawLogin(c, w, bottom); break;
+                case VPN: drawVpn(c, w, bottom); break;
                 case LIST: drawList(c, w, bottom); break;
                 default: drawChat(c, w);
             }
@@ -377,7 +387,17 @@ final class MainView extends View {
         set(medium, 20 * sp, t.onSurface);
         float y = headH() * 0.4f;
         c.drawText(fit(tg.testDc() ? "KeyGram · тест-сервер" : "Вход в Telegram", w - 2 * pad), pad, y - text.ascent(), text);
-        y += text.getFontSpacing() * 1.3f;
+        y += text.getFontSpacing() * 1.15f;
+        String netLine = Vpn.ENABLED && vpnState == Vpn.ON ? "VPN: " + (vpnServer == null || vpnServer.isEmpty() ? "вкл" : vpnServer)
+                : Vpn.ENABLED && vpnState == Vpn.CONNECTING ? "VPN: подключение…"
+                : tg.connText();
+        if (netLine != null && !netLine.isEmpty()) {
+            set(regular, 13 * sp, t.primary);
+            c.drawText(fit(netLine, w - 2 * pad), pad, y - text.ascent(), text);
+            y += text.getFontSpacing() * 1.15f;
+        } else {
+            y += 4 * d;
+        }
         String head, hint = loginHint;
         boolean field = false;
         String fieldText = "";
@@ -426,6 +446,114 @@ final class MainView extends View {
         l.draw(c);
         c.restore();
         return y + l.getHeight();
+    }
+
+    // ---------------- встроенный VPN-прокси (Xray SOCKS5) ----------------
+
+    private void drawVpn(Canvas c, int w, float bottom) {
+        String hTitle = vpnOnboarding ? "VPN перед входом" : "VPN · прокси";
+        float hh = headH();
+        if (vpnCount > 0) {
+            String right = (vpnIndex + 1) + "/" + vpnCount;
+            set(regular, 13 * sp, t.onSurfaceVariant);
+            float rw = text.measureText(right);
+            c.drawText(right, w - 12 * d - rw, mid(hh / 2), text);
+            set(medium, 17 * sp, t.onSurface);
+            c.drawText(fit(hTitle, w - 28 * d - rw), 12 * d, mid(hh / 2), text);
+        } else {
+            drawHeader(c, w, hTitle, t.onSurface);
+        }
+
+        float top = hh;
+        float avail = bottom - top;
+
+        // кнопка питания
+        float rad = Math.min(w * 0.19f, avail * 0.16f);
+        float cx = w / 2f, cy = top + rad + 8 * d;
+        boolean on = vpnState == Vpn.ON, busy = vpnState == Vpn.CONNECTING;
+        fill.setColor(on ? t.primary : busy ? t.secondaryContainer : t.surfaceContainerHigh);
+        c.drawCircle(cx, cy, rad, fill);
+        if (busy) { // бегущая дуга
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setColor(t.primary);
+            stroke.setStrokeWidth(3 * d);
+            float a = (SystemClock.uptimeMillis() % 1200) * 360f / 1200f;
+            r.set(cx - rad + 2 * d, cy - rad + 2 * d, cx + rad - 2 * d, cy + rad - 2 * d);
+            c.drawArc(r, a, 90, false, stroke);
+            postInvalidateDelayed(50);
+        }
+        int glyph = on ? t.onPrimary : busy ? t.onSecondaryContainer : t.onSurfaceVariant;
+        stroke.setStyle(Paint.Style.STROKE);
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setColor(glyph);
+        stroke.setStrokeWidth(Math.max(2 * d, rad * 0.11f));
+        float gr = rad * 0.42f;
+        r.set(cx - gr, cy - gr, cx + gr, cy + gr);
+        c.drawArc(r, -60, 300, false, stroke);
+        c.drawLine(cx, cy - gr * 1.25f, cx, cy - gr * 0.15f, stroke);
+
+        float y = cy + rad + 20 * d * fontScale;
+        String st = on ? "Прокси включён" : busy ? "Подключение…" : "Прокси отключён";
+        set(medium, 18 * sp, on ? t.primary : t.onSurface);
+        center(c, st, cx, y);
+
+        if (vpnCount == 0) {
+            y += 24 * sp;
+            set(regular, 14 * sp, t.onSurfaceVariant);
+            center(c, "Нет VPN-конфигов", cx, y);
+            y += 20 * sp;
+            center(c, fit("OK или зелёная — скан QR", w - 16 * d), cx, y);
+            if (vpnOnboarding) {
+                y += 19 * sp;
+                center(c, fit("Правая — войти без VPN", w - 16 * d), cx, y);
+            }
+            return;
+        }
+
+        // карточка сервера
+        float cardTop = y + 8 * d;
+        float cardH = 15 * sp * 3.0f;
+        r.set(10 * d, cardTop, w - 10 * d, cardTop + cardH);
+        fill.setColor(t.surfaceContainer);
+        c.drawRoundRect(r, 14 * d, 14 * d, fill);
+        float inner = w - 20 * d - 36 * d;
+        set(medium, 16 * sp, t.onSurface);
+        center(c, fit(vpnServer == null ? "" : vpnServer, inner), cx, cardTop + cardH * 0.42f);
+        set(regular, 13 * sp, t.onSurfaceVariant);
+        center(c, fit(vpnSummary == null ? "" : vpnSummary, inner), cx, cardTop + cardH * 0.80f);
+        if (vpnCount > 1) {
+            set(medium, 18 * sp, t.primary);
+            c.drawText("‹", 16 * d, mid(cardTop + cardH / 2), text);
+            c.drawText("›", w - 16 * d - text.measureText("›"), mid(cardTop + cardH / 2), text);
+        }
+
+        y = cardTop + cardH + 19 * sp;
+        if (on) {
+            set(regular, 13 * sp, t.onSurface);
+            String line = Vpn.duration(SystemClock.elapsedRealtime() - vpnSince)
+                    + "   ↑ " + Vpn.bytes(vpnUp) + "   ↓ " + Vpn.bytes(vpnDown);
+            center(c, fit(line, w - 12 * d), cx, y);
+            y += 18 * sp;
+            String dline = vpnDelay != null ? vpnDelay : (vpnPort > 0 ? "SOCKS5 127.0.0.1:" + vpnPort : null);
+            if (dline != null) {
+                set(regular, 13 * sp, vpnDelayBad ? t.error : t.onSurfaceVariant);
+                center(c, fit(dline, w - 12 * d), cx, y);
+            }
+        } else if (vpnError != null && !busy) {
+            set(regular, 13 * sp, t.error);
+            String e = vpnError;
+            for (int line = 0; line < 3 && !e.isEmpty() && y < bottom - 4 * d; line++) {
+                int n = text.breakText(e, true, w - 20 * d, null);
+                String part = line == 2 && n < e.length() ? fit(e, w - 20 * d) : e.substring(0, n);
+                center(c, part, cx, y);
+                e = e.substring(Math.min(n, e.length())).trim();
+                y += 16 * sp;
+            }
+        } else if (!busy) {
+            set(regular, 13 * sp, t.onSurfaceVariant);
+            center(c, fit("Зелёная — добавить по QR", w - 16 * d), cx, y);
+        }
     }
 
     // ---------------- список чатов ----------------
@@ -1066,6 +1194,18 @@ final class MainView extends View {
                 case L_PHONE: case L_CODE: case L_EMAIL_CODE: center = "Далее"; right = typed.isEmpty() ? (login == L_PHONE ? "Выход" : "Назад") : "Стереть"; break;
                 case L_PASSWORD: case L_NAME: case L_EMAIL: center = "Ввести"; right = "Назад"; break;
                 default: center = ""; right = login == L_QR ? "Назад" : "Выход";
+            }
+        } else if (screen == VPN) {
+            left = "Меню";
+            if (vpnCount == 0) {
+                center = "Скан QR";
+                right = vpnOnboarding ? "Без VPN" : "Назад";
+            } else if (vpnOnboarding) {
+                center = vpnState == Vpn.OFF ? "Включить" : "К входу";
+                right = vpnState == Vpn.OFF ? "Без VPN" : "Выкл";
+            } else {
+                center = vpnState == Vpn.OFF ? "Включить" : "Выключить";
+                right = "Назад";
             }
         } else if (screen == LIST) {
             left = "Меню";
